@@ -2,5 +2,5 @@
 entry = "pack.py"
 class = "MultiWanPack"
 dependencies = ["http_pack"]
-version = "0.1.1"
+version = "0.1.2"
 gdMinVersion = "4.6.0"

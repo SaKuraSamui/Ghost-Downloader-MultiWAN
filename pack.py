@@ -10,7 +10,6 @@ from app.models.pack import FeaturePack, PackServices
 from .config import MultiWanConfig
 from .http_hook import getStepPlan, installHttpHook, resolveHttpTaskModule, uninstallHttpHook
 from .socks5_bridge import LocalSocks5Bridge
-from .updater import MultiWanUpdateService
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -27,8 +26,6 @@ class MultiWanPack(FeaturePack):
         super().__init__(services)
         self._bridge = LocalSocks5Bridge()
         self._windowHook: Any = None
-        self.updater = MultiWanUpdateService(self)
-        self.config.bindUpdater(self.updater)
 
     def _installWindowHook(self) -> None:
         if self._windowHook is None:
@@ -70,7 +67,6 @@ class MultiWanPack(FeaturePack):
             self._installWindowHook()
 
     async def deactivate(self) -> None:
-        self.updater.cancel()
         runner = self._services.coroutineRunner if self._services is not None else None
         if runner is not None:
             runner.post(self._uninstallWindowHook)

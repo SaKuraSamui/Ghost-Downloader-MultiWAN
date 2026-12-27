@@ -22,7 +22,6 @@ from .models import (
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
     from app.view.components.setting_card_group import CollapsibleSettingCardGroup
-    from .updater import MultiWanUpdateService
 
 MAX_SAVED_TASK_PLANS = 500
 
@@ -40,18 +39,6 @@ class MultiWanConfig(PackConfig):
     includeVirtualNics = ConfigItem("MultiWan", "IncludeVirtualNics", False, BoolValidator())
     channelsJson = ConfigItem("MultiWan", "ChannelsJson", "")
     taskPlansJson = ConfigItem("MultiWan", "TaskPlansJson", "{}")
-    updateSource = ConfigItem("MultiWan", "UpdateSource", "")
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._updater: MultiWanUpdateService | None = None
-
-    @property
-    def updater(self) -> MultiWanUpdateService | None:
-        return self._updater
-
-    def bindUpdater(self, updater: MultiWanUpdateService | None) -> None:
-        self._updater = updater
 
     def loadLastPlan(self) -> TaskRoutePlan | None:
         rawText = str(self.lastPlanJson.value or "").strip()

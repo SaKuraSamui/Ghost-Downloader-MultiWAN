@@ -30,7 +30,6 @@
   * **并发线程自动提升**：选择多网卡叠加、智能叠加或路由器多拨时，若任务并发数偏低将自动提升（按通道数自动调整，最高 16 线程），避免多线路无法跑满。
   * **异常熔断与防盗链自动回退**：单条线路连续失败 3 次自动熔断冷却 30 秒，优先切往健康线路；遇到绑定 IP 的防盗链资源（副线路返回 HTTP `401` / `403`）时，自动回退并锁定主线路继续下载。
 * **非侵入标题栏切换与 PC / NAS 自动联动**：在新建任务窗口标题栏无侵入嵌入紧凑的 "线路" 下拉选择器，并支持在单任务编辑界面独立修改线路与记住上次线路；与桌面端 NAS 互联功能包配合使用时，切换到 NAS 目标自动隐藏本机线路按钮，切回本机自动恢复。
-* **原生风格插件检查更新**：对齐 Ghost Downloader 3 原生 `UpdateService` 体验，在设置页直接查看当前版本、异步检查更新、浏览更新日志、下载校验（SHA-256）并暂存至待安装目录，重启软件后自动完成升级；同时支持自定义 GitHub 仓库（`owner/repo`）、Releases API 或 `versions.json` 更新源。
 
 ## 界面预览
 
@@ -38,7 +37,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="docs/images/multi-wan-settings.png" alt="多网卡与多拨叠加设置页" />
-      <br /><sub><b>设置页：默认线路模式、路由器模板与原生插件检查更新</b></sub>
+      <br /><sub><b>设置页：默认线路模式、路由器多拨线路池与分流配置生成器</b></sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/images/multi-wan-channels.png" alt="路由器多拨线路池与连通性测试" />
@@ -47,20 +46,24 @@
   </tr>
 </table>
 
-## 安装方式
+## 安装与更新
 
-**环境要求**：Ghost Downloader 3 `v4.6.0+`（依赖内置 `http_pack`，当前版本 `v0.1.1`）。
+**环境要求**：Ghost Downloader 3 `v4.6.0+`（依赖内置 `http_pack`，当前版本 `v0.1.2`）。
 
-### 方式一：下载 Release 压缩包手动安装（推荐）
+### 方式一：通过 Ghost Downloader 社区插件市场安装与更新（推荐）
 
-1. 前往 [Releases](https://github.com/SaKuraSamui/Ghost-Downloader-MultiWAN/releases) 下载最新版 `multi_wan_pack-0.1.1.zip`（或对应最新版本的 `multi_wan_pack-<version>.zip`）。
+本插件支持通过 [Ghost Downloader Community Market](https://github.com/XiaoYouChR/Ghost-Downloader-Market)（`XiaoYouChR/Ghost-Downloader-Market`）在线安装与统一检查更新，无需单独配置更新源。
+
+### 方式二：下载 Release 压缩包手动安装
+
+1. 前往 [Releases](https://github.com/SaKuraSamui/Ghost-Downloader-MultiWAN/releases) 下载最新版 `multi_wan_pack-0.1.2.zip`（或对应最新版本的 `multi_wan_pack-<version>.zip`）。
 2. 解压至 Ghost Downloader 3 的功能包目录：
    * **Windows**：`%LOCALAPPDATA%\GhostDownloader\features\multi_wan_pack`
    * **macOS**：`~/Library/Application Support/GhostDownloader/features/multi_wan_pack`
    * **Linux**：`~/.local/share/GhostDownloader/features/multi_wan_pack`
 3. 确保目录内直接包含 `manifest.toml` 与 `pack.py`（避免多余嵌套目录），重启 Ghost Downloader 3 即可生效。
 
-### 方式二：PowerShell 一键安装（Windows）
+### 方式三：PowerShell 一键安装（Windows）
 
 ```powershell
 irm https://raw.githubusercontent.com/SaKuraSamui/Ghost-Downloader-MultiWAN/main/scripts/install_multi_wan_pack.ps1 | iex
@@ -69,11 +72,11 @@ irm https://raw.githubusercontent.com/SaKuraSamui/Ghost-Downloader-MultiWAN/main
 如需指定本地 zip 包或卸载，可下载脚本后运行：
 
 ```powershell
-.\scripts\install_multi_wan_pack.ps1 -ZipPath .\multi_wan_pack-0.1.1.zip
+.\scripts\install_multi_wan_pack.ps1 -ZipPath .\multi_wan_pack-0.1.2.zip
 .\scripts\install_multi_wan_pack.ps1 -Uninstall
 ```
 
-### 方式三：Shell 一键安装（macOS / Linux）
+### 方式四：Shell 一键安装（macOS / Linux）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SaKuraSamui/Ghost-Downloader-MultiWAN/main/scripts/install_multi_wan_pack.sh | bash
@@ -103,10 +106,6 @@ curl -fsSL https://raw.githubusercontent.com/SaKuraSamui/Ghost-Downloader-MultiW
    * **MikroTik RouterOS v7**：生成独立路由表与 `mangle` 源端口标记规则（注意在 FastTrack 中排除已标记流量）。
    * **OPNsense / pfSense**：按指引在 `Firewall -> Rules -> LAN` 为各源端口段指定对应 WAN 网关（注意在顶部保留内网放行规则）。
 4. 返回线路池点击 **"连通性测试"** 验证每条线路连通与延迟，保存后在新建任务时选择 **"路由器多拨叠加"** 即可。
-
-### 3. 插件检查更新
-
-在 **设置 -> 多网卡与多拨叠加 -> 插件更新** 中点击 **"检查更新"** 即可自动检测 `SaKuraSamui/Ghost-Downloader-MultiWAN` 的新版本；如需指定自定义仓库或镜像源，可在 **"插件更新源"** 填入 `owner/repo` 或自定义 `versions.json` 地址。
 
 ## 开源协议与致谢
 

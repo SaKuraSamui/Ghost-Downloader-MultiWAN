@@ -4,8 +4,8 @@ import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QCoreApplication, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
     QGridLayout,
@@ -24,21 +24,16 @@ from qfluentwidgets import (
     InfoBarPosition,
     LineEdit,
     ListWidget,
-    MessageBox,
     MessageBoxBase,
     PlainTextEdit,
-    PrimaryPushButton,
     PushButton,
     PushSettingCard,
-    SettingCard,
     SpinBox,
     SubtitleLabel,
     SwitchSettingCard,
 )
 
-from app.services.update_service import UpdateState
 from app.view.components.setting_card_group import CollapsibleSettingCardGroup
-from app.view.components.setting_cards import LineEditSettingCard
 
 from .models import (
     ChannelSpec,
@@ -54,7 +49,6 @@ from .router_templates import (
     buildRouterOsTemplate,
 )
 from .scheduler import probeChannel
-from .updater import MultiWanUpdateService, PackUpdateInfo
 
 if TYPE_CHECKING:
     from .config import MultiWanConfig
@@ -635,271 +629,6 @@ class RouterTemplateDialog(MessageBoxBase):
         self.previewEdit.setPlainText(content)
 
 
-class UpdateDetailDialog(MessageBoxBase):
-    """Dialog showing plugin version diff, changelog, and update confirmation."""
-
-    def __init__(
-        self,
-        info: PackUpdateInfo,
-        *,
-        canDownload: bool = True,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._info = info
-        self._canDownload = canDownload
-
-        self.titleLabel = SubtitleLabel("多网卡与多拨插件更新", self)
-        self.versionLabel = BodyLabel("", self)
-        self.releaseLinkButton = PushButton(FluentIcon.GLOBE, "打开发布页", self)
-        self.headerLayout = QHBoxLayout()
-        self.changelogEdit = PlainTextEdit(self)
-
-        self._initWidget()
-        self._initLayout()
-        self._bind()
-
-    def _initWidget(self) -> None:
-        self.widget.setFixedWidth(540)
-        curVer = self._info.currentVersion or "0.0.0"
-        latestVer = self._info.latestVersion or curVer
-        if latestVer and latestVer != curVer:
-            self.versionLabel.setText(f"版本变更: v{curVer} -> v{latestVer}")
-        else:
-            self.versionLabel.setText(f"当前版本: v{curVer}")
-
-        self.releaseLinkButton.setVisible(bool(self._info.releaseUrl))
-
-        self.changelogEdit.setReadOnly(True)
-        self.changelogEdit.setMinimumHeight(200)
-        changelog = self._info.changelog.strip()
-        self.changelogEdit.setPlainText(changelog if changelog else "当前版本未附带更新说明。")
-
-        if self._canDownload:
-            self.yesButton.setText("立即下载并暂存")
-            self.cancelButton.setText("稍后再说")
-        else:
-            self.yesButton.setText("关闭")
-            self.cancelButton.hide()
-
-    def _initLayout(self) -> None:
-        self.headerLayout.setContentsMargins(0, 0, 0, 0)
-        self.headerLayout.setSpacing(8)
-        self.headerLayout.addWidget(self.versionLabel, 1)
-        self.headerLayout.addWidget(self.releaseLinkButton)
-
-        self.viewLayout.addWidget(self.titleLabel)
-        self.viewLayout.addLayout(self.headerLayout)
-        self.viewLayout.addWidget(self.changelogEdit)
-
-    def _bind(self) -> None:
-        self.releaseLinkButton.clicked.connect(self._onOpenReleaseUrl)
-
-    def _onOpenReleaseUrl(self) -> None:
-        if self._info.releaseUrl:
-            QDesktopServices.openUrl(QUrl(self._info.releaseUrl))
-
-
-class PluginUpdateCard(SettingCard):
-    """SettingCard displaying multi_wan_pack version and async update controls."""
-
-    _stateReceived = Signal(object)
-
-    def __init__(
-        self,
-        updater: MultiWanUpdateService,
-        parent: QWidget | None = None,
-    ) -> None:
-        self._updater = updater
-        self._isManualCheck = False
-        self._wasDownloading = False
-        super().__init__(
-            FluentIcon.UPDATE,
-            "插件更新",
-            f"当前版本: v{updater.currentVersion}",
-            parent,
-        )
-        self._initWidget()
-        self._initLayout()
-        self._bind()
-        self._renderInfo(updater.info)
-
-    def _initWidget(self) -> None:
-        self.actionsWidget = QWidget(self)
-        self.actionsLayout = QHBoxLayout(self.actionsWidget)
-        self.detailButton = PushButton("更新详情", self.actionsWidget)
-        self.detailButton.hide()
-        self.actionButton = PrimaryPushButton("检查更新", self.actionsWidget)
-
-    def _initLayout(self) -> None:
-        self.actionsLayout.setContentsMargins(0, 0, 0, 0)
-        self.actionsLayout.setSpacing(8)
-        self.actionsLayout.addWidget(self.detailButton, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.actionsLayout.addWidget(self.actionButton, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.hBoxLayout.addWidget(self.actionsWidget, 0, Qt.AlignmentFlag.AlignRight)
-        self.hBoxLayout.addSpacing(16)
-
-    def _bind(self) -> None:
-        self._stateReceived.connect(self._onUpdateInfo)
-        self.detailButton.clicked.connect(self._onDetailClicked)
-        self.actionButton.clicked.connect(self._onActionClicked)
-        self._updater.changed.connect(self._forwardUpdateInfo)
-        self.destroyed.connect(self._onDestroyed)
-
-    def _forwardUpdateInfo(self, info: PackUpdateInfo) -> None:
-        try:
-            self._stateReceived.emit(info)
-        except RuntimeError:
-            pass
-
-    def _onDestroyed(self, *_args) -> None:
-        try:
-            self._updater.changed.disconnect(self._forwardUpdateInfo)
-        except (RuntimeError, TypeError):
-            pass
-
-    def _renderInfo(self, info: PackUpdateInfo) -> None:
-        curVer = info.currentVersion or self._updater.currentVersion
-        latestVer = info.latestVersion or curVer
-        hasDetail = bool(info.changelog or info.releaseUrl or info.state in (UpdateState.AVAILABLE, UpdateState.READY))
-        self.detailButton.setVisible(hasDetail)
-
-        if info.state == UpdateState.CHECKING:
-            self.setContent(f"当前版本: v{curVer} | 正在检查更新...")
-            self.actionButton.setText("检查中...")
-            self.actionButton.setEnabled(False)
-        elif info.state == UpdateState.AVAILABLE:
-            self.setContent(f"发现新版本: v{curVer} -> v{latestVer}")
-            self.actionButton.setText("立即更新")
-            self.actionButton.setEnabled(True)
-        elif info.state == UpdateState.DOWNLOADING:
-            self.setContent(f"正在下载更新 v{latestVer} ({int(info.progress)}%)")
-            self.actionButton.setText("下载中...")
-            self.actionButton.setEnabled(False)
-        elif info.state == UpdateState.READY:
-            self.setContent(f"更新 v{latestVer} 已就绪，重启软件后生效")
-            self.actionButton.setText("重启生效")
-            self.actionButton.setEnabled(True)
-        elif info.state == UpdateState.FAILED:
-            errText = info.error.strip() or "检查或下载更新失败"
-            self.setContent(f"更新失败: {errText}")
-            self.actionButton.setText("重试")
-            self.actionButton.setEnabled(True)
-        else:
-            self.setContent(f"当前版本: v{curVer}")
-            self.actionButton.setText("检查更新")
-            self.actionButton.setEnabled(True)
-
-    def _onUpdateInfo(self, info: PackUpdateInfo) -> None:
-        self._renderInfo(info)
-        host = self.window() if self.window() is not None else self
-
-        if info.state == UpdateState.DOWNLOADING:
-            self._wasDownloading = True
-            return
-
-        if self._wasDownloading and info.state == UpdateState.READY:
-            self._wasDownloading = False
-            InfoBar.success(
-                title="插件更新已暂存",
-                content=f"v{info.latestVersion} 将在重启 Ghost Downloader 后自动生效",
-                duration=4500,
-                position=InfoBarPosition.BOTTOM_RIGHT,
-                parent=host,
-            )
-            return
-
-        if self._wasDownloading and info.state == UpdateState.FAILED:
-            self._wasDownloading = False
-            InfoBar.error(
-                title="下载更新失败",
-                content=info.error or "无法下载或校验更新包",
-                duration=4000,
-                position=InfoBarPosition.BOTTOM_RIGHT,
-                parent=host,
-            )
-            return
-
-        if not self._isManualCheck or info.state == UpdateState.CHECKING:
-            return
-
-        self._isManualCheck = False
-        if info.state == UpdateState.IDLE:
-            InfoBar.success(
-                title="当前已是最新版本",
-                content=f"当前版本: v{info.currentVersion or self._updater.currentVersion}",
-                duration=3000,
-                position=InfoBarPosition.BOTTOM_RIGHT,
-                parent=host,
-            )
-        elif info.state == UpdateState.AVAILABLE:
-            InfoBar.info(
-                title="发现插件新版本",
-                content=f"v{info.currentVersion} -> v{info.latestVersion}",
-                duration=3500,
-                position=InfoBarPosition.BOTTOM_RIGHT,
-                parent=host,
-            )
-        elif info.state == UpdateState.READY:
-            InfoBar.success(
-                title="插件更新已就绪",
-                content=f"v{info.latestVersion} 已暂存，重启软件后生效",
-                duration=4000,
-                position=InfoBarPosition.BOTTOM_RIGHT,
-                parent=host,
-            )
-        elif info.state == UpdateState.FAILED:
-            InfoBar.error(
-                title="检查更新失败",
-                content=info.error or "无法获取最新版本信息",
-                duration=4000,
-                position=InfoBarPosition.BOTTOM_RIGHT,
-                parent=host,
-            )
-
-    def _onDetailClicked(self) -> None:
-        info = self._updater.info
-        canDownload = info.state == UpdateState.AVAILABLE
-        dialogParent = self.window() if self.window() is not None else self
-        dialog = UpdateDetailDialog(info, canDownload=canDownload, parent=dialogParent)
-        confirmed = dialog.exec()
-        dialog.deleteLater()
-        if confirmed and canDownload:
-            self._updater.download()
-
-    def _onActionClicked(self) -> None:
-        info = self._updater.info
-        if info.state == UpdateState.AVAILABLE:
-            self._onDetailClicked()
-            return
-        if info.state == UpdateState.READY:
-            dialogParent = self.window() if self.window() is not None else self
-            dialog = MessageBox(
-                "重启生效",
-                "新版本已暂存到待安装目录，重启 Ghost Downloader 后自动生效。是否立即退出软件？",
-                dialogParent,
-            )
-            confirmed = dialog.exec()
-            dialog.deleteLater()
-            if confirmed:
-                QCoreApplication.quit()
-            return
-        if info.state == UpdateState.FAILED and (info.downloadUrl or info.sourceKind in ("raw", "release")):
-            self._updater.download()
-            return
-
-        self._isManualCheck = True
-        host = self.window() if self.window() is not None else self
-        InfoBar.info(
-            title="检查更新",
-            content="正在检查多网卡与多拨插件更新...",
-            duration=1500,
-            position=InfoBarPosition.BOTTOM_RIGHT,
-            parent=host,
-        )
-        self._updater.check()
-
-
 def buildMultiWanSettingGroups(
     config: MultiWanConfig,
     parent: QWidget | None = None,
@@ -955,18 +684,6 @@ def buildMultiWanSettingGroups(
         group,
     )
 
-    updateSourceCard = LineEditSettingCard(
-        FluentIcon.LINK,
-        "插件更新源",
-        "留空默认检查 SaKuraSamui/Ghost-Downloader-MultiWAN，也可填写自定义 owner/repo 或 versions.json 地址",
-        configItem=config.updateSource,
-        parent=group,
-        placeholder="留空默认 SaKuraSamui/Ghost-Downloader-MultiWAN",
-    )
-
-    updater = config.updater or MultiWanUpdateService(config=config)
-    pluginUpdateCard = PluginUpdateCard(updater, group)
-
     def onManageChannelsClicked() -> None:
         dialogParent = group.window() if group.window() is not None else parent
         dialog = RouterChannelDialog(config, dialogParent)
@@ -989,7 +706,5 @@ def buildMultiWanSettingGroups(
         virtualNicCard,
         routerChannelCard,
         routerTemplateCard,
-        updateSourceCard,
-        pluginUpdateCard,
     ])
     return [group]
