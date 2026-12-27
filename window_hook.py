@@ -118,7 +118,7 @@ class DraftWindowHook(QObject):
         def wrappedOptions() -> dict[str, Any]:
             result = dict(origOptions())
             try:
-                if headerButton.isVisible():
+                if not headerButton.isHidden():
                     result[OPTION_KEY] = headerButton.routePlan().toDict()
             except RuntimeError:
                 pass

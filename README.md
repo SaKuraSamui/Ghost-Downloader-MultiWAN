@@ -47,11 +47,11 @@
 
 ## 安装方式
 
-**环境要求**：Ghost Downloader 3 `v4.6.0+`（依赖内置 `http_pack`，当前版本 `v0.1.0`）。
+**环境要求**：Ghost Downloader 3 `v4.6.0+`（依赖内置 `http_pack`，当前版本 `v0.1.1`）。
 
 ### 方式一：下载 Release 压缩包手动安装（推荐）
 
-1. 前往 [Releases](https://github.com/SaKuraSamui/Ghost-Downloader-MultiWAN/releases) 下载最新版 `multi_wan_pack-0.1.0.zip`（或对应最新版本的 `multi_wan_pack-<version>.zip`）。
+1. 前往 [Releases](https://github.com/SaKuraSamui/Ghost-Downloader-MultiWAN/releases) 下载最新版 `multi_wan_pack-0.1.1.zip`（或对应最新版本的 `multi_wan_pack-<version>.zip`）。
 2. 解压至 Ghost Downloader 3 的功能包目录：
    * **Windows**：`%LOCALAPPDATA%\GhostDownloader\features\multi_wan_pack`
    * **macOS**：`~/Library/Application Support/GhostDownloader/features/multi_wan_pack`
@@ -67,7 +67,7 @@ irm https://raw.githubusercontent.com/SaKuraSamui/Ghost-Downloader-MultiWAN/main
 如需指定本地 zip 包或卸载，可下载脚本后运行：
 
 ```powershell
-.\scripts\install_multi_wan_pack.ps1 -ZipPath .\multi_wan_pack-0.1.0.zip
+.\scripts\install_multi_wan_pack.ps1 -ZipPath .\multi_wan_pack-0.1.1.zip
 .\scripts\install_multi_wan_pack.ps1 -Uninstall
 ```
 

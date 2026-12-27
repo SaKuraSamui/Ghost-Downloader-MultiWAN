@@ -1,12 +1,52 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import ipaddress
+import re
 import socket
 import struct
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
+
+from loguru import logger
 
 from .models import ChannelSpec
 from .nic_windows import createBoundSocket
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+_BILI_MCDN_IPV4_RE = re.compile(
+    r"^xy(\d{1,3})x(\d{1,3})x(\d{1,3})x(\d{1,3})xy\.mcdn\.bilivideo\.(?:cn|com)$",
+    re.IGNORECASE,
+)
+
+
+def decodeMcdnIpv4Fallback(host: str) -> str | None:
+    """Decode Bilibili MCDN IP-encoded hostnames (xy<a>x<b>x<c>x<d>xy.mcdn.bilivideo.cn)
+    when local DNS returns NXDOMAIN or sinkholes the domain.
+    """
+    match = _BILI_MCDN_IPV4_RE.match(host.strip().rstrip("."))
+    if not match:
+        return None
+    candidate = ".".join(match.groups())
+    try:
+        addr = ipaddress.IPv4Address(candidate)
+    except ValueError:
+        return None
+    if addr.is_private or addr.is_loopback or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+        return None
+    return str(addr)
+
+
+def isSinkholeIp(ipStr: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ipStr)
+    except ValueError:
+        return False
+    return addr.is_unspecified
 
 SOCKS_VERSION = 0x05
 AUTH_NONE = 0x00
@@ -62,6 +102,10 @@ class LocalSocks5Bridge:
         self._channels: dict[str, ChannelSpec] = {}
         self._leasedPorts: set[int] = set()
         self._clientTasks: set[asyncio.Task[None]] = set()
+        self._fallbackProxyGetter: Callable[[], str | None] | None = None
+
+    def setFallbackProxyGetter(self, getter: Callable[[], str | None] | None) -> None:
+        self._fallbackProxyGetter = getter
 
     @property
     def port(self) -> int:
@@ -81,6 +125,7 @@ class LocalSocks5Bridge:
             await self.stop()
             raise RuntimeError("Failed to bind local SOCKS5 bridge socket")
         self._port = int(sockets[0].getsockname()[1])
+        logger.info("MultiWan 本地 SOCKS5 桥接已启动: 127.0.0.1:{}", self._port)
         return self._port
 
     async def stop(self) -> None:
@@ -90,14 +135,16 @@ class LocalSocks5Bridge:
 
         if server is not None:
             server.close()
-            with contextlib.suppress(OSError, asyncio.CancelledError):
-                await server.wait_closed()
 
         tasks = list(self._clientTasks)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+        if server is not None:
+            with contextlib.suppress(OSError, asyncio.CancelledError, asyncio.TimeoutError):
+                await asyncio.wait_for(server.wait_closed(), timeout=2.0)
 
         self._clientTasks.clear()
         self._leasedPorts.clear()
@@ -265,6 +312,7 @@ class LocalSocks5Bridge:
     ) -> tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None, int]:
         loop = asyncio.get_running_loop()
         candidates = await self._resolveTargets(loop, host, port, atyp, channel)
+        lastError: Exception | None = None
 
         for family, sockaddr in candidates:
             ifIndex = 0
@@ -303,9 +351,21 @@ class LocalSocks5Bridge:
                     loop.sock_connect(sock, sockaddr),
                     timeout=CONNECT_TIMEOUT_SECONDS,
                 )
+                sockname = sock.getsockname()
                 reader, writer = await asyncio.open_connection(sock=sock)
+                if channel is not None:
+                    logger.info(
+                        "MultiWan 桥接出站: channel={} ({}) local={}:{} -> {}:{}",
+                        channel.id,
+                        channel.kind,
+                        sockname[0],
+                        sockname[1],
+                        host,
+                        port,
+                    )
                 return reader, writer, leasedPort
-            except (OSError, ValueError, asyncio.TimeoutError):
+            except (OSError, ValueError, asyncio.TimeoutError) as exc:
+                lastError = exc
                 if sock is not None:
                     with contextlib.suppress(OSError):
                         sock.close()
@@ -313,7 +373,169 @@ class LocalSocks5Bridge:
                     self._leasedPorts.discard(leasedPort)
                 continue
 
+        fallbackProxyUrl = self._getFallbackProxyUrl()
+        if fallbackProxyUrl:
+            proxyReader, proxyWriter = await self._openViaUpstreamProxy(
+                fallbackProxyUrl,
+                host,
+                port,
+                atyp,
+            )
+            if proxyReader is not None and proxyWriter is not None:
+                logger.info(
+                    "MultiWan 桥接直连失败，已回退上游代理: channel={} target={}:{} proxy={}",
+                    channel.id if channel is not None else "-",
+                    host,
+                    port,
+                    fallbackProxyUrl,
+                )
+                return proxyReader, proxyWriter, 0
+
+        if channel is not None:
+            logger.warning(
+                "MultiWan 桥接出站失败: channel={} ({}) target={}:{} candidates={} err={}",
+                channel.id,
+                channel.kind,
+                host,
+                port,
+                len(candidates),
+                repr(lastError),
+            )
         return None, None, 0
+
+    def _getFallbackProxyUrl(self) -> str | None:
+        getter = self._fallbackProxyGetter
+        if getter is None:
+            return None
+        try:
+            url = getter()
+        except Exception:
+            return None
+        return str(url).strip() if url else None
+
+    async def _openViaUpstreamProxy(
+        self,
+        proxyUrl: str,
+        host: str,
+        port: int,
+        atyp: int,
+    ) -> tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None]:
+        parsed = urlsplit(proxyUrl)
+        scheme = (parsed.scheme or "").lower()
+        proxyHost = parsed.hostname
+        proxyPort = parsed.port
+        if not proxyHost or not proxyPort:
+            return None, None
+        if proxyHost in {"127.0.0.1", "localhost", "::1"} and proxyPort == self._port:
+            return None, None
+
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(proxyHost, proxyPort),
+                timeout=CONNECT_TIMEOUT_SECONDS,
+            )
+            if scheme in {"http", "https"}:
+                authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+                lines = [
+                    f"CONNECT {authority} HTTP/1.1",
+                    f"Host: {authority}",
+                    "Proxy-Connection: Keep-Alive",
+                ]
+                if parsed.username is not None or parsed.password is not None:
+                    user = unquote(parsed.username or "")
+                    pwd = unquote(parsed.password or "")
+                    token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+                    lines.append(f"Proxy-Authorization: Basic {token}")
+                req = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+                writer.write(req)
+                await writer.drain()
+
+                headerBlock = await asyncio.wait_for(
+                    reader.readuntil(b"\r\n\r\n"),
+                    timeout=HANDSHAKE_TIMEOUT_SECONDS,
+                )
+                statusLine = headerBlock.split(b"\r\n", 1)[0].decode("latin-1", errors="ignore")
+                parts = statusLine.split(" ", 2)
+                if len(parts) < 2 or not parts[0].upper().startswith("HTTP/") or int(parts[1]) != 200:
+                    raise OSError(f"Upstream HTTP proxy rejected CONNECT: {statusLine}")
+                return reader, writer
+
+            if scheme in {"socks5", "socks5h"}:
+                hasAuth = parsed.username is not None or parsed.password is not None
+                if hasAuth:
+                    writer.write(bytes([SOCKS_VERSION, 0x02, AUTH_NONE, AUTH_USERPASS]))
+                else:
+                    writer.write(bytes([SOCKS_VERSION, 0x01, AUTH_NONE]))
+                await writer.drain()
+
+                ver, method = await asyncio.wait_for(
+                    reader.readexactly(2),
+                    timeout=HANDSHAKE_TIMEOUT_SECONDS,
+                )
+                if ver != SOCKS_VERSION:
+                    raise OSError(f"Invalid upstream SOCKS5 version: {ver}")
+                if method == AUTH_USERPASS:
+                    userBytes = unquote(parsed.username or "").encode("utf-8")[:255]
+                    passBytes = unquote(parsed.password or "").encode("utf-8")[:255]
+                    writer.write(
+                        bytes([AUTH_USERPASS_VERSION, len(userBytes)])
+                        + userBytes
+                        + bytes([len(passBytes)])
+                        + passBytes
+                    )
+                    await writer.drain()
+                    _, authStatus = await asyncio.wait_for(
+                        reader.readexactly(2),
+                        timeout=HANDSHAKE_TIMEOUT_SECONDS,
+                    )
+                    if authStatus != 0x00:
+                        raise OSError("Upstream SOCKS5 authentication failed")
+                elif method != AUTH_NONE:
+                    raise OSError(f"Unsupported upstream SOCKS5 auth method: {method}")
+
+                if atyp == ATYP_IPV4:
+                    addrPayload = bytes([ATYP_IPV4]) + socket.inet_pton(socket.AF_INET, host)
+                elif atyp == ATYP_IPV6:
+                    addrPayload = bytes([ATYP_IPV6]) + socket.inet_pton(socket.AF_INET6, host)
+                else:
+                    hostBytes = host.encode("utf-8")
+                    addrPayload = bytes([ATYP_DOMAIN, len(hostBytes)]) + hostBytes
+
+                writer.write(
+                    bytes([SOCKS_VERSION, CMD_CONNECT, 0x00])
+                    + addrPayload
+                    + struct.pack("!H", port)
+                )
+                await writer.drain()
+
+                repHeader = await asyncio.wait_for(
+                    reader.readexactly(4),
+                    timeout=CONNECT_TIMEOUT_SECONDS,
+                )
+                if repHeader[0] != SOCKS_VERSION or repHeader[1] != REP_SUCCEEDED:
+                    raise OSError(f"Upstream SOCKS5 CONNECT failed: rep={repHeader[1]}")
+                repAtyp = repHeader[3]
+                if repAtyp == ATYP_IPV4:
+                    await reader.readexactly(4 + 2)
+                elif repAtyp == ATYP_IPV6:
+                    await reader.readexactly(16 + 2)
+                elif repAtyp == ATYP_DOMAIN:
+                    domLen = (await reader.readexactly(1))[0]
+                    await reader.readexactly(domLen + 2)
+                else:
+                    raise OSError(f"Unsupported upstream SOCKS5 reply atyp: {repAtyp}")
+                return reader, writer
+
+            return None, None
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError, asyncio.LimitOverrunError) as exc:
+            logger.debug("MultiWan 上游代理回退失败 ({} -> {}:{}): {}", proxyUrl, host, port, repr(exc))
+            if writer is not None:
+                with contextlib.suppress(OSError, RuntimeError):
+                    writer.close()
+                with contextlib.suppress(OSError, RuntimeError, asyncio.CancelledError):
+                    await writer.wait_closed()
+            return None, None
 
     async def _resolveTargets(
         self,
@@ -328,20 +550,35 @@ class LocalSocks5Bridge:
         if atyp == ATYP_IPV6:
             return [(socket.AF_INET6, (host, port, 0, 0))]
 
+        infos: list[Any] = []
         try:
             infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError:
-            return []
+            infos = []
 
         ordered: list[tuple[int, tuple]] = []
         ipv4Items: list[tuple[int, tuple]] = []
         ipv6Items: list[tuple[int, tuple]] = []
 
         for family, _, _, _, sockaddr in infos:
+            ipStr = str(sockaddr[0]) if sockaddr else ""
+            if isSinkholeIp(ipStr):
+                continue
             if family == socket.AF_INET:
                 ipv4Items.append((family, sockaddr))
             elif family == socket.AF_INET6:
                 ipv6Items.append((family, sockaddr))
+
+        if not ipv4Items and not ipv6Items:
+            mcdnIp = decodeMcdnIpv4Fallback(host)
+            if mcdnIp is not None:
+                logger.info(
+                    "MultiWan 本地 DNS 未解析到 {}，使用 MCDN IP 回退: {}:{}",
+                    host,
+                    mcdnIp,
+                    port,
+                )
+                ipv4Items.append((socket.AF_INET, (mcdnIp, port)))
 
         if channel is not None and channel.kind == "local_nic":
             hasV4 = channel.nicIfIndex > 0 or (bool(channel.localIp) and ":" not in channel.localIp)
