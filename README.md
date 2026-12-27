@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/icon.png" alt="Ghost Downloader Multi-WAN" width="112" height="112" />
+
 # Ghost Downloader Multi-WAN Pack
 
 适用于 [Ghost Downloader 3](https://github.com/XiaoYouChR/Ghost-Downloader-3) 的 **多网卡与路由器多拨带宽叠加** 功能包（`multi_wan_pack`）
